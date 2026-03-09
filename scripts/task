@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# task — Query and manage supervised coding tasks.
+#
+# Usage:
+#   task status  <task-id>                        One-line summary
+#   task list    [--state running|done|failed|cancelled|all]
+#   task cancel  <task-id>                        Cancel a running task
+#   task log     <task-id> [--lines N]            Capture tmux pane output
+#   task inspect <task-id>                        Print full state.json
+#   task clean   [--before YYYYMMDD]              Remove completed/failed task dirs
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+TASKS_DIR="$SKILL_DIR/runtime/tasks"
+NOTIFY="$SCRIPT_DIR/notify"
+
+# --- Helpers ---
+
+read_field() {
+  local file="$1" field="$2"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2]); print('' if v is None else v)" "$file" "$field"
+}
+
+check_liveness() {
+  # If state says running but tmux session is gone, auto-correct to failed
+  local task_dir="$1"
+  local state_file="$task_dir/state.json"
+  local state tmux_session
+
+  state="$(read_field "$state_file" "state")"
+  if [[ "$state" != "running" ]]; then
+    return
+  fi
+
+  tmux_session="$(read_field "$state_file" "tmuxSession")"
+  if ! tmux has-session -t "$tmux_session" 2>/dev/null; then
+    "$NOTIFY" --task-id "$(read_field "$state_file" "taskId")" --status failed
+  fi
+}
+
+# --- Subcommands ---
+
+cmd_status() {
+  local task_id="$1"
+  local task_dir="$TASKS_DIR/$task_id"
+  local state_file="$task_dir/state.json"
+
+  if [[ ! -f "$state_file" ]]; then
+    echo "Error: task '$task_id' not found" >&2
+    exit 1
+  fi
+
+  check_liveness "$task_dir"
+
+  python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+parts = [d['taskId'], d['runner'], d['state']]
+if d.get('exitCode') is not None:
+    parts.append(f\"exit:{d['exitCode']}\")
+elapsed = ''
+if d.get('completedAt') and d.get('createdAt'):
+    from datetime import datetime
+    try:
+        t0 = datetime.fromisoformat(d['createdAt'].replace('Z','+00:00'))
+        t1 = datetime.fromisoformat(d['completedAt'].replace('Z','+00:00'))
+        secs = int((t1-t0).total_seconds())
+        if secs < 60:
+            elapsed = f'{secs}s'
+        else:
+            elapsed = f'{secs//60}m{secs%60}s'
+        parts.append(elapsed)
+    except: pass
+prompt = d.get('prompt','')
+if len(prompt) > 60:
+    prompt = prompt[:57] + '...'
+parts.append(repr(prompt))
+print('  '.join(str(p) for p in parts))
+" "$state_file"
+}
+
+cmd_list() {
+  local filter_state="all"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --state) filter_state="$2"; shift 2 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  if [[ ! -d "$TASKS_DIR" ]] || [[ -z "$(ls -A "$TASKS_DIR" 2>/dev/null)" ]]; then
+    echo "No tasks found."
+    return
+  fi
+
+  # Check liveness for all tasks
+  for task_dir in "$TASKS_DIR"/*/; do
+    [[ -f "$task_dir/state.json" ]] && check_liveness "$task_dir"
+  done
+
+  printf "%-20s %-8s %-10s %-6s %s\n" "TASK ID" "RUNNER" "STATE" "EXIT" "PROMPT"
+  printf "%-20s %-8s %-10s %-6s %s\n" "-------" "------" "-----" "----" "------"
+
+  for task_dir in "$TASKS_DIR"/*/; do
+    [[ -f "$task_dir/state.json" ]] || continue
+
+    python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+state = d['state']
+if sys.argv[2] != 'all' and state != sys.argv[2]:
+    exit()
+exit_code = str(d['exitCode']) if d.get('exitCode') is not None else '-'
+prompt = d.get('prompt','')
+if len(prompt) > 40:
+    prompt = prompt[:37] + '...'
+print(f\"{d['taskId']:<20s} {d['runner']:<8s} {state:<10s} {exit_code:<6s} {prompt}\")
+" "$task_dir/state.json" "$filter_state"
+  done
+}
+
+cmd_cancel() {
+  local task_id="$1"
+  local task_dir="$TASKS_DIR/$task_id"
+  local state_file="$task_dir/state.json"
+
+  if [[ ! -f "$state_file" ]]; then
+    echo "Error: task '$task_id' not found" >&2
+    exit 1
+  fi
+
+  local state tmux_session
+  state="$(read_field "$state_file" "state")"
+
+  if [[ "$state" != "running" ]]; then
+    echo "Task $task_id is not running (state: $state)" >&2
+    exit 1
+  fi
+
+  tmux_session="$(read_field "$state_file" "tmuxSession")"
+
+  # Send C-c first, then kill session
+  if tmux has-session -t "$tmux_session" 2>/dev/null; then
+    tmux send-keys -t "$tmux_session" C-c 2>/dev/null || true
+    sleep 1
+    tmux kill-session -t "$tmux_session" 2>/dev/null || true
+  fi
+
+  # Update state
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  python3 -c "
+import json, sys
+with open(sys.argv[1], 'r') as f:
+    state = json.load(f)
+state['state'] = 'cancelled'
+state['updatedAt'] = sys.argv[2]
+state['completedAt'] = sys.argv[2]
+with open(sys.argv[1], 'w') as f:
+    json.dump(state, f, indent=2)
+    f.write('\n')
+" "$state_file" "$now"
+  echo "Task $task_id cancelled."
+}
+
+cmd_log() {
+  local task_id="$1"; shift
+  local lines=50
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --lines) lines="$2"; shift 2 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  local task_dir="$TASKS_DIR/$task_id"
+  local state_file="$task_dir/state.json"
+
+  if [[ ! -f "$state_file" ]]; then
+    echo "Error: task '$task_id' not found" >&2
+    exit 1
+  fi
+
+  local tmux_session
+  tmux_session="$(read_field "$state_file" "tmuxSession")"
+
+  # Try live capture first
+  if tmux has-session -t "$tmux_session" 2>/dev/null; then
+    tmux capture-pane -t "$tmux_session" -p -S "-$lines"
+  elif [[ -f "$task_dir/output.log" ]]; then
+    tail -n "$lines" "$task_dir/output.log"
+  else
+    echo "No log available (tmux session gone, no output.log captured)." >&2
+    exit 1
+  fi
+}
+
+cmd_inspect() {
+  local task_id="$1"
+  local task_dir="$TASKS_DIR/$task_id"
+  local state_file="$task_dir/state.json"
+
+  if [[ ! -f "$state_file" ]]; then
+    echo "Error: task '$task_id' not found" >&2
+    exit 1
+  fi
+
+  check_liveness "$task_dir"
+  python3 -m json.tool "$state_file"
+}
+
+cmd_clean() {
+  local before=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --before) before="$2"; shift 2 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  if [[ ! -d "$TASKS_DIR" ]] || [[ -z "$(ls -A "$TASKS_DIR" 2>/dev/null)" ]]; then
+    echo "No tasks to clean."
+    return
+  fi
+
+  local count=0
+  for task_dir in "$TASKS_DIR"/*/; do
+    [[ -f "$task_dir/state.json" ]] || continue
+
+    local state task_id created_date
+    state="$(read_field "$task_dir/state.json" "state")"
+
+    # Only clean completed, failed, or cancelled tasks
+    if [[ "$state" == "running" ]]; then
+      continue
+    fi
+
+    task_id="$(read_field "$task_dir/state.json" "taskId")"
+
+    if [[ -n "$before" ]]; then
+      # Extract date prefix from task ID (YYYYMMDD-...)
+      created_date="${task_id%%-*}"
+      if [[ "$created_date" > "$before" || "$created_date" == "$before" ]]; then
+        continue
+      fi
+    fi
+
+    rm -rf "$task_dir"
+    count=$((count + 1))
+  done
+
+  echo "Cleaned $count task(s)."
+}
+
+# --- Main dispatch ---
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: task <status|list|cancel|log|inspect|clean> [args]" >&2
+  exit 1
+fi
+
+SUBCMD="$1"; shift
+
+case "$SUBCMD" in
+  status)
+    [[ $# -lt 1 ]] && { echo "Usage: task status <task-id>" >&2; exit 1; }
+    cmd_status "$1"
+    ;;
+  list)
+    cmd_list "$@"
+    ;;
+  cancel)
+    [[ $# -lt 1 ]] && { echo "Usage: task cancel <task-id>" >&2; exit 1; }
+    cmd_cancel "$1"
+    ;;
+  log)
+    [[ $# -lt 1 ]] && { echo "Usage: task log <task-id> [--lines N]" >&2; exit 1; }
+    cmd_log "$@"
+    ;;
+  inspect)
+    [[ $# -lt 1 ]] && { echo "Usage: task inspect <task-id>" >&2; exit 1; }
+    cmd_inspect "$1"
+    ;;
+  clean)
+    cmd_clean "$@"
+    ;;
+  *)
+    echo "Unknown subcommand: $SUBCMD" >&2
+    echo "Usage: task <status|list|cancel|log|inspect|clean> [args]" >&2
+    exit 1
+    ;;
+esac

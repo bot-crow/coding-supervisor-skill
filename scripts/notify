@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# notify — Update task state and fire completion notifications.
+#
+# Usage:
+#   notify --task-id <id> --status <done|failed> [--exit-code N] [--channel <target>]
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+TASKS_DIR="$SKILL_DIR/runtime/tasks"
+
+# --- Parse args ---
+TASK_ID=""
+STATUS=""
+EXIT_CODE=""
+CHANNEL=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task-id)   TASK_ID="$2"; shift 2 ;;
+    --status)    STATUS="$2"; shift 2 ;;
+    --exit-code) EXIT_CODE="$2"; shift 2 ;;
+    --channel)   CHANNEL="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$TASK_ID" || -z "$STATUS" ]]; then
+  echo "Usage: notify --task-id <id> --status <done|failed> [--exit-code N] [--channel <target>]" >&2
+  exit 1
+fi
+
+TASK_DIR="$TASKS_DIR/$TASK_ID"
+STATE_FILE="$TASK_DIR/state.json"
+
+if [[ ! -f "$STATE_FILE" ]]; then
+  echo "Error: state.json not found for task $TASK_ID" >&2
+  exit 1
+fi
+
+NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+RUNNER="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['runner'])" "$STATE_FILE")"
+TMUX_SESSION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['tmuxSession'])" "$STATE_FILE")"
+
+# Capture last 50 lines from tmux pane if session still exists
+if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
+  tmux capture-pane -t "$TMUX_SESSION" -p -S -50 > "$TASK_DIR/output.log" 2>/dev/null || true
+fi
+
+# Build event text
+TEXT="Task $TASK_ID ($RUNNER): $STATUS"
+if [[ -n "$EXIT_CODE" ]]; then
+  TEXT="$TEXT (exit $EXIT_CODE)"
+fi
+
+# Fire openclaw system event
+openclaw system event --text "$TEXT" --mode now 2>/dev/null || true
+
+# Send to channel if specified
+if [[ -n "$CHANNEL" ]]; then
+  openclaw message send --target "$CHANNEL" -m "$TEXT" 2>/dev/null || true
+fi
+
+# Update state.json
+python3 -c "
+import json, sys
+
+state_file = sys.argv[1]
+status = sys.argv[2]
+now = sys.argv[3]
+exit_code = sys.argv[4]
+
+with open(state_file, 'r') as f:
+    state = json.load(f)
+
+state['state'] = status
+state['updatedAt'] = now
+state['completedAt'] = now
+state['notifiedAt'] = now
+
+if exit_code:
+    state['exitCode'] = int(exit_code)
+
+if status == 'failed' and not exit_code:
+    state['error'] = 'session exited unexpectedly'
+
+with open(state_file, 'w') as f:
+    json.dump(state, f, indent=2)
+    f.write('\n')
+" "$STATE_FILE" "$STATUS" "$NOW" "$EXIT_CODE"

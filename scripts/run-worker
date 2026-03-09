@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# run-worker — Launch a coding agent in a tracked tmux session.
+#
+# Usage:
+#   run-worker --runner <codex|claude> --workdir <path> --prompt "<text>"
+#              [--task-id <id>] [--model <model>] [--notify-channel <target>]
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+TASKS_DIR="$SKILL_DIR/runtime/tasks"
+NOTIFY="$SCRIPT_DIR/notify"
+
+# --- Parse args ---
+RUNNER=""
+WORKDIR=""
+PROMPT=""
+TASK_ID=""
+MODEL=""
+NOTIFY_CHANNEL=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --runner)         RUNNER="$2"; shift 2 ;;
+    --workdir)        WORKDIR="$2"; shift 2 ;;
+    --prompt)         PROMPT="$2"; shift 2 ;;
+    --task-id)        TASK_ID="$2"; shift 2 ;;
+    --model)          MODEL="$2"; shift 2 ;;
+    --notify-channel) NOTIFY_CHANNEL="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+# --- Validate ---
+if [[ -z "$RUNNER" || -z "$WORKDIR" || -z "$PROMPT" ]]; then
+  echo "Usage: run-worker --runner <codex|claude> --workdir <path> --prompt \"<text>\"" >&2
+  echo "                  [--task-id <id>] [--model <model>] [--notify-channel <target>]" >&2
+  exit 1
+fi
+
+if [[ "$RUNNER" != "codex" && "$RUNNER" != "claude" ]]; then
+  echo "Error: --runner must be 'codex' or 'claude'" >&2
+  exit 1
+fi
+
+if ! command -v "$RUNNER" &>/dev/null; then
+  echo "Error: '$RUNNER' not found in PATH" >&2
+  exit 1
+fi
+
+if [[ ! -d "$WORKDIR" ]]; then
+  echo "Error: workdir '$WORKDIR' does not exist" >&2
+  exit 1
+fi
+
+if ! command -v tmux &>/dev/null; then
+  echo "Error: tmux is required but not found in PATH" >&2
+  exit 1
+fi
+
+# --- Generate task ID if not provided ---
+if [[ -z "$TASK_ID" ]]; then
+  TASK_ID="$(date +%Y%m%d)-$(openssl rand -hex 3)"
+fi
+
+TASK_DIR="$TASKS_DIR/$TASK_ID"
+TMUX_SESSION="oc-${RUNNER}-${TASK_ID}"
+NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# --- Create task directory and initial state ---
+mkdir -p "$TASK_DIR"
+
+python3 -c "
+import json, sys
+state = {
+    'taskId': sys.argv[1],
+    'runner': sys.argv[2],
+    'state': 'running',
+    'workdir': sys.argv[3],
+    'prompt': sys.argv[4],
+    'model': sys.argv[5] if sys.argv[5] else None,
+    'tmuxSession': sys.argv[6],
+    'notifyChannel': sys.argv[7] if sys.argv[7] else None,
+    'createdAt': sys.argv[8],
+    'updatedAt': sys.argv[8],
+    'exitCode': None,
+    'error': None,
+    'completedAt': None,
+    'notifiedAt': None,
+    'pid': None,
+}
+with open(sys.argv[9], 'w') as f:
+    json.dump(state, f, indent=2)
+    f.write('\n')
+" "$TASK_ID" "$RUNNER" "$WORKDIR" "$PROMPT" "$MODEL" "$TMUX_SESSION" "$NOTIFY_CHANNEL" "$NOW" "$TASK_DIR/state.json"
+
+# --- Save prompt to file (avoids shell quoting issues in tmux) ---
+printf '%s' "$PROMPT" > "$TASK_DIR/prompt.txt"
+
+# --- Build wrapper script ---
+MODEL_FLAG=""
+if [[ -n "$MODEL" ]]; then
+  MODEL_FLAG="--model $MODEL"
+fi
+
+CHANNEL_FLAG=""
+if [[ -n "$NOTIFY_CHANNEL" ]]; then
+  CHANNEL_FLAG="--channel $NOTIFY_CHANNEL"
+fi
+
+cat > "$TASK_DIR/wrapper.sh" <<WRAPPER
+#!/usr/bin/env bash
+set -uo pipefail
+PROMPT="\$(cat '$TASK_DIR/prompt.txt')"
+cd '$WORKDIR'
+WRAPPER
+
+case "$RUNNER" in
+  codex)
+    echo "codex exec --full-auto $MODEL_FLAG \"\$PROMPT\"" >> "$TASK_DIR/wrapper.sh"
+    ;;
+  claude)
+    echo "claude --print --permission-mode bypassPermissions $MODEL_FLAG -- \"\$PROMPT\"" >> "$TASK_DIR/wrapper.sh"
+    ;;
+esac
+
+cat >> "$TASK_DIR/wrapper.sh" <<WRAPPER
+EXIT_CODE=\$?
+'$NOTIFY' --task-id '$TASK_ID' --exit-code \$EXIT_CODE --status \$([ \$EXIT_CODE -eq 0 ] && echo done || echo failed) $CHANNEL_FLAG
+exit \$EXIT_CODE
+WRAPPER
+
+chmod +x "$TASK_DIR/wrapper.sh"
+
+# --- Launch tmux session ---
+tmux new-session -d -s "$TMUX_SESSION" "$TASK_DIR/wrapper.sh"
+
+# --- Capture pane PID and update state ---
+PANE_PID="$(tmux list-panes -t "$TMUX_SESSION" -F '#{pane_pid}' 2>/dev/null | head -1)" || true
+if [[ -n "$PANE_PID" ]]; then
+  python3 -c "
+import json, sys
+with open(sys.argv[1], 'r') as f:
+    state = json.load(f)
+state['pid'] = int(sys.argv[2])
+state['updatedAt'] = sys.argv[3]
+with open(sys.argv[1], 'w') as f:
+    json.dump(state, f, indent=2)
+    f.write('\n')
+" "$TASK_DIR/state.json" "$PANE_PID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
+
+echo "$TASK_ID"
